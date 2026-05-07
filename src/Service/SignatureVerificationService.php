@@ -399,6 +399,353 @@ class SignatureVerificationService
         return "\x30" . \chr($totalLen) . "\x02" . \chr($rLen) . $r . "\x02" . \chr($sLen) . $s;
     }
 
+    // =====================================================================
+    // RFC 9421 HTTP Message Signatures
+    // =====================================================================
+
+    /**
+     * Create Content-Digest header value for an HTTP body (RFC 9530).
+     *
+     * The digest is computed over the raw body bytes — no JSON
+     * canonicalization is needed.
+     *
+     * @param string $body Raw HTTP body bytes
+     *
+     * @return string Content-Digest header value, e.g. sha-256=:BASE64:
+     */
+    public function createContentDigest(string $body): string
+    {
+        $digest = hash('sha256', $body, true);
+
+        return 'sha-256=:' . base64_encode($digest) . ':';
+    }
+
+    /**
+     * Create RFC 9421 signature headers for an HTTP response.
+     *
+     * Signed components: @status, content-digest, content-type.
+     *
+     * @param int    $statusCode    HTTP status code (200, 201, etc.)
+     * @param string $contentType   Content-Type header value
+     * @param string $body          Raw response body bytes
+     * @param string $privateKeyPem Private key in PEM format
+     * @param string $keyId         Key ID (kid) for Signature-Input
+     *
+     * @return array{Signature-Input: string, Signature: string, Content-Digest: string}
+     */
+    public function createResponseSignature(
+        int $statusCode,
+        string $contentType,
+        string $body,
+        string $privateKeyPem,
+        string $keyId,
+    ): array {
+        $contentDigest = $this->createContentDigest($body);
+        $created = time();
+
+        // Build component list for responses
+        $components = ['"@status"', '"content-digest"', '"content-type"'];
+        $componentList = '(' . implode(' ', $components) . ')';
+
+        // Build Signature-Input value
+        $signatureInputValue = $componentList
+            . ';created=' . $created
+            . ';keyid="' . $keyId . '"';
+
+        // Build the signature base string (RFC 9421 Section 2.5)
+        $signatureBase = '"@status": ' . $statusCode . "\n"
+            . '"content-digest": ' . $contentDigest . "\n"
+            . '"content-type": ' . $contentType . "\n"
+            . '"@signature-params": ' . $signatureInputValue;
+
+        // Sign the base string
+        $signatureRaw = $this->signEs256($signatureBase, $privateKeyPem);
+        $signatureB64 = base64_encode($signatureRaw);
+
+        return [
+            'Signature-Input' => 'sig1=' . $signatureInputValue,
+            'Signature' => 'sig1=:' . $signatureB64 . ':',
+            'Content-Digest' => $contentDigest,
+        ];
+    }
+
+    /**
+     * Create RFC 9421 signature headers for an HTTP request.
+     *
+     * Signed components vary depending on the request (body present,
+     * idempotency key present, UCP-Agent present, etc.).
+     *
+     * @param string      $method       HTTP method (POST, GET, etc.)
+     * @param string      $authority    Host / authority
+     * @param string      $path         Request path
+     * @param array       $headers      Associative array of headers (lowercase keys)
+     * @param string      $body         Raw request body (empty string if none)
+     * @param string      $privateKeyPem Private key in PEM format
+     * @param string      $keyId        Key ID for Signature-Input
+     *
+     * @return array{Signature-Input: string, Signature: string, Content-Digest?: string}
+     */
+    public function createRequestSignature9421(
+        string $method,
+        string $authority,
+        string $path,
+        array $headers,
+        string $body,
+        string $privateKeyPem,
+        string $keyId,
+    ): array {
+        $components = ['"@method"', '"@authority"', '"@path"'];
+        $baseLines = [
+            '"@method": ' . strtoupper($method),
+            '"@authority": ' . $authority,
+            '"@path": ' . $path,
+        ];
+
+        // Conditionally add query if present
+        $query = $headers['@query'] ?? null;
+        if ($query !== null) {
+            $components[] = '"@query"';
+            $baseLines[] = '"@query": ?' . ltrim($query, '?');
+        }
+
+        // Add UCP-Agent if present
+        $ucpAgent = $headers['ucp-agent'] ?? null;
+        if ($ucpAgent !== null) {
+            $components[] = '"ucp-agent"';
+            $baseLines[] = '"ucp-agent": ' . $ucpAgent;
+        }
+
+        // Add idempotency-key for state-changing methods
+        $idempotencyKey = $headers['idempotency-key'] ?? null;
+        if ($idempotencyKey !== null) {
+            $components[] = '"idempotency-key"';
+            $baseLines[] = '"idempotency-key": ' . $idempotencyKey;
+        }
+
+        $resultHeaders = [];
+
+        // Add body-related components if body is present
+        if ($body !== '') {
+            $contentDigest = $this->createContentDigest($body);
+            $resultHeaders['Content-Digest'] = $contentDigest;
+
+            $contentType = $headers['content-type'] ?? 'application/json';
+
+            $components[] = '"content-digest"';
+            $baseLines[] = '"content-digest": ' . $contentDigest;
+
+            $components[] = '"content-type"';
+            $baseLines[] = '"content-type": ' . $contentType;
+        }
+
+        $created = time();
+        $componentList = '(' . implode(' ', $components) . ')';
+        $signatureInputValue = $componentList
+            . ';created=' . $created
+            . ';keyid="' . $keyId . '"';
+
+        $baseLines[] = '"@signature-params": ' . $signatureInputValue;
+        $signatureBase = implode("\n", $baseLines);
+
+        $signatureRaw = $this->signEs256($signatureBase, $privateKeyPem);
+        $signatureB64 = base64_encode($signatureRaw);
+
+        $resultHeaders['Signature-Input'] = 'sig1=' . $signatureInputValue;
+        $resultHeaders['Signature'] = 'sig1=:' . $signatureB64 . ':';
+
+        return $resultHeaders;
+    }
+
+    /**
+     * Verify an incoming RFC 9421 HTTP Message Signature on a request.
+     *
+     * @param string $method         HTTP method
+     * @param string $authority       Host / authority
+     * @param string $path            Request path
+     * @param array  $headers         Request headers (lowercase keys => values)
+     * @param string $signatureInput  Signature-Input header value
+     * @param string $signature       Signature header value
+     * @param array  $publicKeys      Array of JWK public keys from signer profile
+     *
+     * @return bool True if signature is valid
+     */
+    public function verifyRequestSignature9421(
+        string $method,
+        string $authority,
+        string $path,
+        array $headers,
+        string $signatureInput,
+        string $signature,
+        array $publicKeys,
+    ): bool {
+        try {
+            // Parse Signature-Input to extract components and parameters
+            // Format: sig1=("@method" "@authority" "@path" ...);keyid="...";created=...
+            $parsed = $this->parseSignatureInput($signatureInput);
+            if ($parsed === null) {
+                return false;
+            }
+
+            $components = $parsed['components'];
+            $params = $parsed['params'];
+            $sigInputValue = $parsed['raw_value'];
+
+            // Extract keyid
+            $keyId = $params['keyid'] ?? null;
+
+            // Find matching public key
+            $publicKey = null;
+            foreach ($publicKeys as $key) {
+                if ($keyId === null || ($key['kid'] ?? '') === $keyId) {
+                    $publicKey = $key;
+                    break;
+                }
+            }
+
+            if ($publicKey === null) {
+                return false;
+            }
+
+            // Convert JWK to PEM
+            $publicKeyPem = $this->keyManagementService->jwkToPem($publicKey);
+            if ($publicKeyPem === null) {
+                return false;
+            }
+
+            // Verify Content-Digest if it's in the signed components
+            if (\in_array('content-digest', $components, true)) {
+                $body = $headers['_body'] ?? '';
+                $expectedDigest = $this->createContentDigest($body);
+                $actualDigest = $headers['content-digest'] ?? '';
+                if ($actualDigest !== $expectedDigest) {
+                    return false;
+                }
+            }
+
+            // Reconstruct the signature base string
+            $baseLines = [];
+            foreach ($components as $component) {
+                $value = $this->resolveComponentValue($component, $method, $authority, $path, $headers);
+                if ($value === null) {
+                    return false;
+                }
+                $baseLines[] = '"' . $component . '": ' . $value;
+            }
+            $baseLines[] = '"@signature-params": ' . $sigInputValue;
+            $signatureBase = implode("\n", $baseLines);
+
+            // Parse the signature value
+            // Format: sig1=:BASE64VALUE:
+            $signatureRaw = $this->parseSignatureValue($signature);
+            if ($signatureRaw === null) {
+                return false;
+            }
+
+            // Verify
+            return $this->verifyEs256($signatureBase, $signatureRaw, $publicKeyPem);
+        } catch (\Exception $e) {
+            return false;
+        }
+    }
+
+    /**
+     * Parse a Signature-Input header value.
+     *
+     * @param string $signatureInput e.g. sig1=("@method" "@authority" "@path");keyid="merchant-2026";created=123
+     *
+     * @return array{components: list<string>, params: array<string, string>, raw_value: string}|null
+     */
+    private function parseSignatureInput(string $signatureInput): ?array
+    {
+        // Remove the label prefix (e.g., "sig1=")
+        $labelEnd = strpos($signatureInput, '=');
+        if ($labelEnd === false) {
+            return null;
+        }
+        $value = substr($signatureInput, $labelEnd + 1);
+
+        // Extract the component list from parentheses
+        if (!str_starts_with($value, '(')) {
+            return null;
+        }
+
+        $closeParenPos = strpos($value, ')');
+        if ($closeParenPos === false) {
+            return null;
+        }
+
+        $componentStr = substr($value, 1, $closeParenPos - 1);
+        $components = [];
+
+        // Parse quoted component identifiers
+        if (preg_match_all('/"([^"]+)"/', $componentStr, $matches)) {
+            $components = $matches[1];
+        }
+
+        // Parse parameters after the parenthesized list
+        $paramStr = substr($value, $closeParenPos + 1);
+        $params = [];
+        // Match ;key="value" or ;key=value
+        if (preg_match_all('/;(\w+)=(?:"([^"]+)"|(\d+))/', $paramStr, $paramMatches, \PREG_SET_ORDER)) {
+            foreach ($paramMatches as $match) {
+                $params[$match[1]] = $match[2] !== '' ? $match[2] : $match[3];
+            }
+        }
+
+        return [
+            'components' => $components,
+            'params' => $params,
+            'raw_value' => $value,
+        ];
+    }
+
+    /**
+     * Resolve the value of a component for the signature base string.
+     *
+     * @param string $component  Component identifier (e.g., "@method", "content-type")
+     * @param string $method     HTTP method
+     * @param string $authority  Host / authority
+     * @param string $path       Request path
+     * @param array  $headers    Request headers (lowercase keys)
+     *
+     * @return string|null Resolved value or null if not available
+     */
+    private function resolveComponentValue(
+        string $component,
+        string $method,
+        string $authority,
+        string $path,
+        array $headers,
+    ): ?string {
+        return match ($component) {
+            '@method' => strtoupper($method),
+            '@authority' => $authority,
+            '@path' => $path,
+            '@query' => '?' . ltrim($headers['@query'] ?? '', '?'),
+            '@status' => $headers['@status'] ?? null,
+            default => $headers[$component] ?? null,
+        };
+    }
+
+    /**
+     * Parse the Signature header value and return the raw signature bytes.
+     *
+     * @param string $signatureHeader e.g. sig1=:BASE64VALUE:
+     *
+     * @return string|null Raw signature bytes or null on failure
+     */
+    private function parseSignatureValue(string $signatureHeader): ?string
+    {
+        // Format: sig1=:BASE64VALUE:
+        if (preg_match('/^sig1=:([A-Za-z0-9+\/=]+):$/', $signatureHeader, $matches)) {
+            $decoded = base64_decode($matches[1], true);
+
+            return $decoded !== false ? $decoded : null;
+        }
+
+        return null;
+    }
+
     /**
      * Canonicalize JSON for consistent signing.
      *

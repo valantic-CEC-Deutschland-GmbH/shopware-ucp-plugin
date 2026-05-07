@@ -51,16 +51,31 @@ class AgentAuthorizationService
     /**
      * Authorize an incoming UCP request.
      *
+     * Supports both RFC 9421 HTTP Message Signatures (Signature-Input + Signature headers)
+     * and the legacy detached JWS format (Request-Signature header) for backward compatibility.
+     *
      * @param string $ucpAgentHeader The UCP-Agent header value
-     * @param string $requestSignature The Request-Signature header value (optional)
+     * @param string $requestSignature The Request-Signature header value (legacy, optional)
      * @param string $requestBody The raw request body
      * @param string $salesChannelId Sales channel ID
+     * @param string|null $signatureInput RFC 9421 Signature-Input header (optional)
+     * @param string|null $signature9421 RFC 9421 Signature header (optional)
+     * @param string $method HTTP method (for RFC 9421 verification)
+     * @param string $authority Host/authority (for RFC 9421 verification)
+     * @param string $path Request path (for RFC 9421 verification)
+     * @param array $extraHeaders Additional headers for RFC 9421 verification
      */
     public function authorizeRequest(
         ?string $ucpAgentHeader,
         ?string $requestSignature,
         string $requestBody,
-        string $salesChannelId
+        string $salesChannelId,
+        ?string $signatureInput = null,
+        ?string $signature9421 = null,
+        string $method = 'POST',
+        string $authority = '',
+        string $path = '',
+        array $extraHeaders = [],
     ): AuthorizationResult {
         // Check if authorization is required
         $whitelistEnabled = $this->systemConfigService->getBool(
@@ -99,15 +114,33 @@ class AgentAuthorizationService
 
         // Verify signature if required
         if ($requireSignature) {
-            if (empty($requestSignature)) {
-                return AuthorizationResult::denied('Missing Request-Signature header');
+            $hasRfc9421 = !empty($signatureInput) && !empty($signature9421);
+            $hasLegacy = !empty($requestSignature);
+
+            if (!$hasRfc9421 && !$hasLegacy) {
+                return AuthorizationResult::denied('Missing signature headers (Signature-Input+Signature or Request-Signature)');
             }
 
-            $signatureResult = $this->verifyAgentSignature(
-                $profileUrl,
-                $requestSignature,
-                $requestBody
-            );
+            // Prefer RFC 9421 if both present
+            if ($hasRfc9421) {
+                $signatureResult = $this->verifyAgentSignature9421(
+                    $profileUrl,
+                    $signatureInput,
+                    $signature9421,
+                    $method,
+                    $authority,
+                    $path,
+                    $ucpAgentHeader,
+                    $requestBody,
+                    $extraHeaders,
+                );
+            } else {
+                $signatureResult = $this->verifyAgentSignature(
+                    $profileUrl,
+                    $requestSignature,
+                    $requestBody
+                );
+            }
 
             if (!$signatureResult->isAllowed()) {
                 return $signatureResult;
@@ -170,7 +203,76 @@ class AgentAuthorizationService
     }
 
     /**
-     * Verify the agent's request signature.
+     * Verify the agent's request signature using RFC 9421 HTTP Message Signatures.
+     */
+    private function verifyAgentSignature9421(
+        string $profileUrl,
+        string $signatureInput,
+        string $signature,
+        string $method,
+        string $authority,
+        string $path,
+        ?string $ucpAgentHeader,
+        string $body,
+        array $extraHeaders,
+    ): AuthorizationResult {
+        try {
+            // Fetch the agent's profile to get their public keys
+            $profile = $this->platformProfileService->fetchProfile($profileUrl);
+
+            if ($profile === null) {
+                return AuthorizationResult::denied('Could not fetch agent profile');
+            }
+
+            $signingKeys = $profile['signing_keys'] ?? [];
+
+            if (empty($signingKeys)) {
+                return AuthorizationResult::denied('No signing keys in agent profile');
+            }
+
+            // Build headers map for verification
+            $headers = $extraHeaders;
+            $headers['_body'] = $body;
+            if ($ucpAgentHeader !== null) {
+                $headers['ucp-agent'] = $ucpAgentHeader;
+            }
+            if ($body !== '') {
+                $contentDigest = $this->signatureService->createContentDigest($body);
+                $headers['content-digest'] = $contentDigest;
+                $headers['content-type'] = $extraHeaders['content-type'] ?? 'application/json';
+            }
+
+            $isValid = $this->signatureService->verifyRequestSignature9421(
+                $method,
+                $authority,
+                $path,
+                $headers,
+                $signatureInput,
+                $signature,
+                $signingKeys,
+            );
+
+            if ($isValid) {
+                $this->log('info', 'Agent RFC 9421 signature verified', ['profile' => $profileUrl]);
+
+                return AuthorizationResult::allowed('RFC 9421 signature verified');
+            }
+
+            $this->log('warning', 'Agent RFC 9421 signature verification failed', ['profile' => $profileUrl]);
+
+            return AuthorizationResult::denied('Invalid RFC 9421 request signature');
+        } catch (\Exception $e) {
+            $this->log('error', 'RFC 9421 signature verification error', [
+                'profile' => $profileUrl,
+                'error' => $e->getMessage(),
+            ]);
+
+            return AuthorizationResult::denied('Signature verification error: ' . $e->getMessage());
+        }
+    }
+
+    /**
+     * Verify the agent's request signature (legacy detached JWS format).
      */
     private function verifyAgentSignature(
         string $profileUrl,

@@ -10,10 +10,16 @@ use Shopware\Core\System\SalesChannel\SalesChannelContext;
 use Shopware\Storefront\Framework\Routing\StorefrontRouteScope;
 use SwagUcp\Mapper\CheckoutMapper;
 use SwagUcp\Service\AgentAuthorizationService;
+use SwagUcp\Service\Ap2MandateService;
+use SwagUcp\Service\BuyerConsentService;
 use SwagUcp\Service\CapabilityNegotiationService;
 use SwagUcp\Service\CheckoutService;
+use SwagUcp\Service\DiscountService;
 use SwagUcp\Service\DiscoveryService;
+use SwagUcp\Service\PlatformProfileService;
+use SwagUcp\Service\ResponseSigningService;
 use SwagUcp\Service\SchemaValidationService;
+use SwagUcp\Ucp;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -29,6 +35,11 @@ class CheckoutController
         private readonly CheckoutMapper $checkoutMapper,
         private readonly AgentAuthorizationService $agentAuthorizationService,
         private readonly DiscoveryService $discoveryService,
+        private readonly DiscountService $discountService,
+        private readonly BuyerConsentService $buyerConsentService,
+        private readonly Ap2MandateService $ap2MandateService,
+        private readonly PlatformProfileService $platformProfileService,
+        private readonly ResponseSigningService $responseSigningService,
     ) {
     }
 
@@ -58,11 +69,42 @@ class CheckoutController
             // Validate against UCP schema
             $this->schemaValidationService->validate('checkout.create', $checkoutData, $activeCapabilities);
 
+            // Validate and store buyer consent if present and capability is active
+            if (Ucp::hasCapability($activeCapabilities, Ucp::CAPABILITY_BUYER_CONSENT)
+                && isset($checkoutData['buyer']['consent'])) {
+                $checkoutData['buyer']['consent'] = $this->buyerConsentService->validateConsent(
+                    $checkoutData['buyer']['consent']
+                );
+            }
+
             // Create checkout session
             $checkoutSession = $this->checkoutService->createSession($checkoutData, $activeCapabilities, $context);
 
+            // Apply discount codes if present and capability is active
+            $discountMessages = [];
+            if (Ucp::hasCapability($activeCapabilities, Ucp::CAPABILITY_DISCOUNT)
+                && isset($checkoutData['discounts']['codes'])) {
+                $cart = $this->checkoutService->getCart($context);
+                $discountResult = $this->discountService->applyDiscountCodes(
+                    $checkoutData['discounts']['codes'],
+                    $cart,
+                    $context
+                );
+                $checkoutSession->checkoutData['discounts'] = [
+                    'codes' => $discountResult['codes'],
+                    'applied' => $discountResult['applied'],
+                ];
+                $discountMessages = $discountResult['messages'];
+                $this->checkoutService->persistSession($checkoutSession, $context);
+            }
+
             // Map to UCP format
             $ucpCheckout = $this->checkoutMapper->mapToUcp($checkoutSession, $activeCapabilities, $context);
+
+            // Merge discount warning messages
+            if (!empty($discountMessages)) {
+                $ucpCheckout['messages'] = array_merge($ucpCheckout['messages'] ?? [], $discountMessages);
+            }
 
             // Add UCP metadata
             $ucpCheckout['ucp'] = [
@@ -70,7 +112,15 @@ class CheckoutController
                 'capabilities' => $activeCapabilities,
             ];
 
-            return new JsonResponse($ucpCheckout, Response::HTTP_CREATED);
+            // Embed AP2 merchant authorization if capability is active
+            if ($this->ap2MandateService->isAp2Active($activeCapabilities)) {
+                $ucpCheckout = $this->ap2MandateService->embedMerchantAuthorization($ucpCheckout, $context);
+                // Store merchant_authorization in session for consistency
+                $checkoutSession->checkoutData['_ap2_merchant_authorization'] = $ucpCheckout['ap2']['merchant_authorization'];
+                $this->checkoutService->persistSession($checkoutSession, $context);
+            }
+
+            return $this->signedResponse($ucpCheckout, Response::HTTP_CREATED, $context);
         } catch (\InvalidArgumentException $e) {
             return $this->errorResponse('invalid_request', $e->getMessage(), Response::HTTP_BAD_REQUEST);
         } catch (\Exception $e) {
@@ -90,7 +140,12 @@ class CheckoutController
                 'capabilities' => $checkoutSession->capabilities,
             ];
 
-            return new JsonResponse($ucpCheckout);
+            // Embed AP2 merchant authorization if capability is active
+            if ($this->ap2MandateService->isAp2Active($checkoutSession->capabilities)) {
+                $ucpCheckout = $this->ap2MandateService->embedMerchantAuthorization($ucpCheckout, $context);
+            }
+
+            return $this->signedResponse($ucpCheckout, Response::HTTP_OK, $context);
         } catch (\RuntimeException $e) {
             return $this->errorResponse('not_found', 'Checkout session not found', Response::HTTP_NOT_FOUND);
         }
@@ -110,16 +165,56 @@ class CheckoutController
             // Validate against schema
             $this->schemaValidationService->validate('checkout.update', $checkoutData, $checkoutSession->capabilities);
 
+            // Validate and normalize buyer consent if present and capability is active
+            if (Ucp::hasCapability($checkoutSession->capabilities, Ucp::CAPABILITY_BUYER_CONSENT)
+                && isset($checkoutData['buyer']['consent'])) {
+                $checkoutData['buyer']['consent'] = $this->buyerConsentService->validateConsent(
+                    $checkoutData['buyer']['consent']
+                );
+            }
+
             // Update session
             $this->checkoutService->updateSession($checkoutSession, $checkoutData, $context);
 
+            // Apply discount codes if present and capability is active
+            $discountMessages = [];
+            if (Ucp::hasCapability($checkoutSession->capabilities, Ucp::CAPABILITY_DISCOUNT)
+                && isset($checkoutData['discounts']['codes'])) {
+                $cart = $this->checkoutService->getCart($context);
+                $discountResult = $this->discountService->applyDiscountCodes(
+                    $checkoutData['discounts']['codes'],
+                    $cart,
+                    $context
+                );
+                $checkoutSession->checkoutData['discounts'] = [
+                    'codes' => $discountResult['codes'],
+                    'applied' => $discountResult['applied'],
+                ];
+                $discountMessages = $discountResult['messages'];
+                $this->checkoutService->persistSession($checkoutSession, $context);
+            }
+
             $ucpCheckout = $this->checkoutMapper->mapToUcp($checkoutSession, $checkoutSession->capabilities, $context);
+
+            // Merge discount warning messages
+            if (!empty($discountMessages)) {
+                $ucpCheckout['messages'] = array_merge($ucpCheckout['messages'] ?? [], $discountMessages);
+            }
+
             $ucpCheckout['ucp'] = [
                 'version' => $this->discoveryService->getUcpVersion($context->getSalesChannelId()),
                 'capabilities' => $checkoutSession->capabilities,
             ];
 
-            return new JsonResponse($ucpCheckout);
+            // Embed AP2 merchant authorization if capability is active
+            if ($this->ap2MandateService->isAp2Active($checkoutSession->capabilities)) {
+                $ucpCheckout = $this->ap2MandateService->embedMerchantAuthorization($ucpCheckout, $context);
+                // Store merchant_authorization in session for consistency
+                $checkoutSession->checkoutData['_ap2_merchant_authorization'] = $ucpCheckout['ap2']['merchant_authorization'];
+                $this->checkoutService->persistSession($checkoutSession, $context);
+            }
+
+            return $this->signedResponse($ucpCheckout, Response::HTTP_OK, $context);
         } catch (\RuntimeException $e) {
             return $this->errorResponse('not_found', 'Checkout session not found', Response::HTTP_NOT_FOUND);
         } catch (\InvalidArgumentException $e) {
@@ -138,6 +233,47 @@ class CheckoutController
                 return $this->errorResponse('invalid_json', 'Invalid JSON in request body', Response::HTTP_BAD_REQUEST);
             }
 
+            // Verify AP2 checkout mandate if capability is active
+            if ($this->ap2MandateService->isAp2Active($checkoutSession->capabilities)) {
+                $checkoutMandate = $completeData['ap2']['checkout_mandate'] ?? null;
+                if ($checkoutMandate === null || $checkoutMandate === '') {
+                    return $this->errorResponse(
+                        'mandate_required',
+                        'AP2 was negotiated, but the request lacks ap2.checkout_mandate',
+                        Response::HTTP_BAD_REQUEST
+                    );
+                }
+
+                // Get platform profile URL from UCP-Agent header
+                $platformProfileUrl = $this->platformProfileService->parseUcpAgentHeader(
+                    $request->headers->get('UCP-Agent')
+                );
+
+                $mandateResult = $this->ap2MandateService->verifyCheckoutMandate(
+                    $checkoutMandate,
+                    array_merge($checkoutSession->checkoutData, ['id' => $checkoutSession->id]),
+                    $context,
+                    $platformProfileUrl
+                );
+
+                if (!$mandateResult['valid']) {
+                    $errorCode = $mandateResult['error_code'] ?? 'mandate_invalid_signature';
+                    $errorMessages = [
+                        'mandate_required' => 'AP2 was negotiated, but the request lacks ap2.checkout_mandate',
+                        'mandate_invalid_signature' => 'The mandate signature cannot be verified',
+                        'mandate_expired' => 'The mandate exp timestamp has passed',
+                        'mandate_scope_mismatch' => 'The mandate is bound to a different checkout',
+                        'agent_missing_key' => 'Platform profile lacks a valid signing_keys entry',
+                    ];
+
+                    return $this->errorResponse(
+                        $errorCode,
+                        $errorMessages[$errorCode] ?? 'Mandate verification failed',
+                        Response::HTTP_BAD_REQUEST
+                    );
+                }
+            }
+
             $paymentData = $completeData['payment_data'] ?? null;
 
             // Complete checkout and create order
@@ -154,11 +290,13 @@ class CheckoutController
                 'capabilities' => $checkoutSession->capabilities,
             ];
 
-            return new JsonResponse($ucpCheckout);
+            return $this->signedResponse($ucpCheckout, Response::HTTP_OK, $context);
         } catch (\RuntimeException $e) {
-            return $this->errorResponse('not_found', 'Checkout session not found', Response::HTTP_NOT_FOUND);
+            return $this->errorResponse('complete_error', $e->getMessage(), Response::HTTP_INTERNAL_SERVER_ERROR);
         } catch (\InvalidArgumentException $e) {
             return $this->errorResponse('invalid_request', $e->getMessage(), Response::HTTP_BAD_REQUEST);
+        } catch (\Throwable $e) {
+            return $this->errorResponse('internal_error', get_class($e) . ': ' . $e->getMessage(), Response::HTTP_INTERNAL_SERVER_ERROR);
         }
     }
 
@@ -175,10 +313,22 @@ class CheckoutController
                 'capabilities' => $checkoutSession->capabilities,
             ];
 
-            return new JsonResponse($ucpCheckout);
+            return $this->signedResponse($ucpCheckout, Response::HTTP_OK, $context);
         } catch (\RuntimeException $e) {
             return $this->errorResponse('not_found', 'Checkout session not found', Response::HTTP_NOT_FOUND);
         }
+    }
+
+    /**
+     * Create a signed JSON response with RFC 9421 headers.
+     */
+    private function signedResponse(array $data, int $status, SalesChannelContext $context): JsonResponse
+    {
+        return $this->responseSigningService->createSignedJsonResponse(
+            $data,
+            $status,
+            $context->getSalesChannelId(),
+        );
     }
 
     /**

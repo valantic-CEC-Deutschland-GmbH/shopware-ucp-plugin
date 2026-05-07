@@ -17,6 +17,7 @@ class WebhookService
 {
     public function __construct(
         private readonly SignatureVerificationService $signatureService,
+        private readonly KeyManagementService $keyManagementService,
         private readonly ?HttpClientInterface $httpClient = null,
         private readonly ?LoggerInterface $logger = null,
     ) {
@@ -45,17 +46,44 @@ class WebhookService
                 return new WebhookResult(false, 'Failed to serialize payload');
             }
 
-            // Create signature
-            $signature = $this->signatureService->createRequestSignature($body, $salesChannelId);
+            // Parse the webhook URL for authority and path
+            $parsedUrl = parse_url($webhookUrl);
+            $authority = $parsedUrl['host'] ?? '';
+            if (isset($parsedUrl['port'])) {
+                $authority .= ':' . $parsedUrl['port'];
+            }
+            $path = $parsedUrl['path'] ?? '/';
+
+            $privateKeyPem = $this->keyManagementService->getPrivateKey($salesChannelId);
+            $keyId = $this->keyManagementService->getKeyId($salesChannelId);
+
+            // Build RFC 9421 signature headers
+            $signatureHeaders = [];
+            if ($privateKeyPem !== null) {
+                $signatureHeaders = $this->signatureService->createRequestSignature9421(
+                    'POST',
+                    $authority,
+                    $path,
+                    [
+                        'content-type' => 'application/json',
+                    ],
+                    $body,
+                    $privateKeyPem,
+                    $keyId,
+                );
+            }
+
+            // Also include legacy Request-Signature for backward compat
+            $legacySignature = $this->signatureService->createRequestSignature($body, $salesChannelId);
 
             // Build headers
-            $headers = [
+            $headers = array_merge([
                 'Content-Type' => 'application/json',
                 'Accept' => 'application/json',
-                'Request-Signature' => $signature,
+                'Request-Signature' => $legacySignature,
                 'X-UCP-Event' => $eventType,
                 'User-Agent' => 'SwagUcp/1.0',
-            ];
+            ], $signatureHeaders);
 
             // Send webhook
             if ($this->httpClient === null) {

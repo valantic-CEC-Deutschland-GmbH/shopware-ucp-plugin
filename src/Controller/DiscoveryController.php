@@ -44,13 +44,16 @@ class DiscoveryController
                         'spec' => Ucp::SPEC_OVERVIEW,
                         'rest' => [
                             'schema' => Ucp::SERVICE_SHOPPING_REST_SCHEMA,
-                            'endpoint' => $baseUrl . '/ucp/checkout-sessions',
+                            'endpoint' => $baseUrl . '/ucp',
                         ],
                         'mcp' => [
                             'schema' => Ucp::SERVICE_SHOPPING_MCP_SCHEMA,
                             'endpoint' => $baseUrl . '/ucp/mcp',
                         ],
                     ],
+                ],
+                'identity' => [
+                    'oauth_metadata' => $baseUrl . '/.well-known/oauth-authorization-server',
                 ],
             ],
             'signing_keys' => $this->discoveryService->getSigningKeys($salesChannelId),

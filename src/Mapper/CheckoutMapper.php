@@ -33,9 +33,14 @@ class CheckoutMapper
             'totals' => $this->calculateTotals($checkoutData),
         ];
 
-        // Add buyer if available
+        // Add buyer if available (includes consent if present)
         if (isset($checkoutData['buyer'])) {
             $ucpCheckout['buyer'] = $checkoutData['buyer'];
+        }
+
+        // Add discounts if capability is active and data is present
+        if (Ucp::hasCapability($capabilities, Ucp::CAPABILITY_DISCOUNT) && isset($checkoutData['discounts'])) {
+            $ucpCheckout['discounts'] = $checkoutData['discounts'];
         }
 
         // Add fulfillment if capability is active
@@ -96,6 +101,47 @@ class CheckoutMapper
             ];
         }
 
+        // Add discount totals if discounts are present
+        $itemsDiscountTotal = 0;
+        $orderDiscountTotal = 0;
+        if (isset($checkoutData['discounts']['applied'])) {
+            foreach ($checkoutData['discounts']['applied'] as $appliedDiscount) {
+                $discountAmount = $appliedDiscount['amount'] ?? 0;
+                // If discount has allocations pointing to line items, it's an items_discount
+                $hasLineItemAllocations = false;
+                if (isset($appliedDiscount['allocations'])) {
+                    foreach ($appliedDiscount['allocations'] as $allocation) {
+                        if (isset($allocation['path']) && str_starts_with($allocation['path'], '$.line_items')) {
+                            $hasLineItemAllocations = true;
+                            break;
+                        }
+                    }
+                }
+
+                if ($hasLineItemAllocations) {
+                    $itemsDiscountTotal += $discountAmount;
+                } else {
+                    $orderDiscountTotal += $discountAmount;
+                }
+            }
+        }
+
+        if ($itemsDiscountTotal > 0) {
+            $totals[] = [
+                'type' => 'items_discount',
+                'display_text' => 'Item Discounts',
+                'amount' => -$itemsDiscountTotal,
+            ];
+        }
+
+        if ($orderDiscountTotal > 0) {
+            $totals[] = [
+                'type' => 'discount',
+                'display_text' => 'Order Discount',
+                'amount' => -$orderDiscountTotal,
+            ];
+        }
+
         // Add shipping if fulfillment is present
         $shippingCost = 0;
         if (isset($checkoutData['fulfillment'])) {
@@ -109,8 +155,8 @@ class CheckoutMapper
             }
         }
 
-        // Total
-        $total = $subtotal + $tax + $shippingCost;
+        // Total (subtract discounts)
+        $total = $subtotal + $tax + $shippingCost - $itemsDiscountTotal - $orderDiscountTotal;
         $totals[] = [
             'type' => 'total',
             'amount' => $total,

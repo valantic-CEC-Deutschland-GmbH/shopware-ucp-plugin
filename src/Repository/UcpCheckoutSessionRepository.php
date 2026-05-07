@@ -51,6 +51,20 @@ class UcpCheckoutSessionRepository
         return $this->hydrate($row);
     }
 
+    public function findByOrderId(string $orderId, Context $context): ?UcpCheckoutSession
+    {
+        $row = $this->connection->fetchAssociative(
+            'SELECT * FROM ucp_checkout_session WHERE order_id = ? LIMIT 1',
+            [$orderId]
+        );
+
+        if (!$row) {
+            return null;
+        }
+
+        return $this->hydrate($row);
+    }
+
     /**
      * @param array<string, mixed> $row
      */

@@ -8,6 +8,7 @@ use PHPUnit\Framework\TestCase;
 use Shopware\Core\System\SystemConfig\SystemConfigService;
 use SwagUcp\Service\DiscoveryService;
 use SwagUcp\Service\KeyManagementService;
+use SwagUcp\Ucp;
 
 class DiscoveryServiceTest extends TestCase
 {
@@ -61,20 +62,83 @@ class DiscoveryServiceTest extends TestCase
         $capabilities = $this->service->getCapabilities('test-channel');
 
         $this->assertIsArray($capabilities);
-        $this->assertGreaterThanOrEqual(1, count($capabilities));
+        $this->assertCount(10, $capabilities, 'All 10 capabilities must be advertised');
 
-        $checkoutCap = null;
+        // Verify all expected capability names are present
+        $capabilityNames = array_map(fn (array $cap) => $cap['name'], $capabilities);
+
+        $expectedCapabilities = [
+            Ucp::CAPABILITY_CHECKOUT,
+            Ucp::CAPABILITY_FULFILLMENT,
+            Ucp::CAPABILITY_CATALOG_SEARCH,
+            Ucp::CAPABILITY_CATALOG_LOOKUP,
+            Ucp::CAPABILITY_CART,
+            Ucp::CAPABILITY_ORDER,
+            Ucp::CAPABILITY_DISCOUNT,
+            Ucp::CAPABILITY_BUYER_CONSENT,
+            Ucp::CAPABILITY_AP2_MANDATE,
+            Ucp::CAPABILITY_IDENTITY_LINKING,
+        ];
+
+        foreach ($expectedCapabilities as $expectedName) {
+            $this->assertContains($expectedName, $capabilityNames, "Missing capability: $expectedName");
+        }
+
+        // Verify each capability has the required fields
         foreach ($capabilities as $cap) {
-            if ($cap['name'] === 'dev.ucp.shopping.checkout') {
-                $checkoutCap = $cap;
-                break;
+            $this->assertArrayHasKey('name', $cap);
+            $this->assertArrayHasKey('version', $cap);
+            $this->assertArrayHasKey('spec', $cap);
+            $this->assertArrayHasKey('schema', $cap);
+            $this->assertEquals('2026-01-11', $cap['version']);
+        }
+
+        // Verify checkout capability specifically
+        $checkoutCap = $this->findCapability($capabilities, Ucp::CAPABILITY_CHECKOUT);
+        $this->assertNotNull($checkoutCap);
+        $this->assertArrayNotHasKey('extends', $checkoutCap);
+
+        // Verify fulfillment extends checkout
+        $fulfillmentCap = $this->findCapability($capabilities, Ucp::CAPABILITY_FULFILLMENT);
+        $this->assertNotNull($fulfillmentCap);
+        $this->assertEquals(Ucp::CAPABILITY_CHECKOUT, $fulfillmentCap['extends']);
+
+        // Verify discount extends both cart and checkout
+        $discountCap = $this->findCapability($capabilities, Ucp::CAPABILITY_DISCOUNT);
+        $this->assertNotNull($discountCap);
+        $this->assertEquals([Ucp::CAPABILITY_CART, Ucp::CAPABILITY_CHECKOUT], $discountCap['extends']);
+
+        // Verify buyer_consent extends checkout
+        $buyerConsentCap = $this->findCapability($capabilities, Ucp::CAPABILITY_BUYER_CONSENT);
+        $this->assertNotNull($buyerConsentCap);
+        $this->assertEquals(Ucp::CAPABILITY_CHECKOUT, $buyerConsentCap['extends']);
+
+        // Verify ap2_mandate extends checkout
+        $ap2MandateCap = $this->findCapability($capabilities, Ucp::CAPABILITY_AP2_MANDATE);
+        $this->assertNotNull($ap2MandateCap);
+        $this->assertEquals(Ucp::CAPABILITY_CHECKOUT, $ap2MandateCap['extends']);
+
+        // Verify root capabilities have no extends
+        foreach ([Ucp::CAPABILITY_CHECKOUT, Ucp::CAPABILITY_CATALOG_SEARCH, Ucp::CAPABILITY_CATALOG_LOOKUP, Ucp::CAPABILITY_CART, Ucp::CAPABILITY_ORDER, Ucp::CAPABILITY_IDENTITY_LINKING] as $rootCap) {
+            $cap = $this->findCapability($capabilities, $rootCap);
+            $this->assertArrayNotHasKey('extends', $cap, "Root capability $rootCap should not have extends");
+        }
+    }
+
+    /**
+     * @param list<array<string, mixed>> $capabilities
+     *
+     * @return array<string, mixed>|null
+     */
+    private function findCapability(array $capabilities, string $name): ?array
+    {
+        foreach ($capabilities as $cap) {
+            if (($cap['name'] ?? null) === $name) {
+                return $cap;
             }
         }
 
-        $this->assertNotNull($checkoutCap);
-        $this->assertEquals('2026-01-11', $checkoutCap['version']);
-        $this->assertArrayHasKey('spec', $checkoutCap);
-        $this->assertArrayHasKey('schema', $checkoutCap);
+        return null;
     }
 
     public function testGetSigningKeys(): void

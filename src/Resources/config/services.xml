@@ -18,6 +18,11 @@
             <argument type="service" id="SwagUcp\Mapper\CheckoutMapper"/>
             <argument type="service" id="SwagUcp\Service\AgentAuthorizationService"/>
             <argument type="service" id="SwagUcp\Service\DiscoveryService"/>
+            <argument type="service" id="SwagUcp\Service\DiscountService"/>
+            <argument type="service" id="SwagUcp\Service\BuyerConsentService"/>
+            <argument type="service" id="SwagUcp\Service\Ap2MandateService"/>
+            <argument type="service" id="SwagUcp\Service\PlatformProfileService"/>
+            <argument type="service" id="SwagUcp\Service\ResponseSigningService"/>
             <tag name="controller.service_arguments"/>
         </service>
 
@@ -33,6 +38,9 @@
             <argument type="service" id="Shopware\Core\Checkout\Order\SalesChannel\OrderService"/>
             <argument type="service" id="SwagUcp\Service\PaymentProcessingService"/>
             <argument type="service" id="SwagUcp\Service\DiscoveryService"/>
+            <argument type="service" id="Shopware\Core\Checkout\Customer\SalesChannel\RegisterRoute"/>
+            <argument type="service" id="Shopware\Core\System\SalesChannel\Context\SalesChannelContextService"/>
+            <argument type="service" id="SwagUcp\Service\CartManagementService"/>
         </service>
 
         <service id="SwagUcp\Service\CapabilityNegotiationService"/>
@@ -68,8 +76,14 @@
             <argument type="service" id="http_client" on-invalid="null"/>
         </service>
 
+        <service id="SwagUcp\Service\ResponseSigningService">
+            <argument type="service" id="SwagUcp\Service\SignatureVerificationService"/>
+            <argument type="service" id="SwagUcp\Service\KeyManagementService"/>
+        </service>
+
         <service id="SwagUcp\Service\WebhookService">
             <argument type="service" id="SwagUcp\Service\SignatureVerificationService"/>
+            <argument type="service" id="SwagUcp\Service\KeyManagementService"/>
             <argument type="service" id="http_client" on-invalid="null"/>
             <argument type="service" id="logger" on-invalid="null"/>
         </service>
@@ -81,9 +95,95 @@
             <argument type="service" id="logger" on-invalid="null"/>
         </service>
 
+        <!-- Order Services -->
+        <service id="SwagUcp\Service\OrderReadService">
+            <argument type="service" id="order.repository"/>
+            <argument type="service" id="SwagUcp\Repository\UcpCheckoutSessionRepository"/>
+            <argument type="service" id="SwagUcp\Service\DiscoveryService"/>
+        </service>
+
+        <service id="SwagUcp\Controller\OrderController">
+            <argument type="service" id="SwagUcp\Service\OrderReadService"/>
+            <argument type="service" id="SwagUcp\Service\AgentAuthorizationService"/>
+            <argument type="service" id="SwagUcp\Service\DiscoveryService"/>
+            <argument type="service" id="SwagUcp\Service\ResponseSigningService"/>
+            <tag name="controller.service_arguments"/>
+        </service>
+
+        <!-- Catalog Services -->
+        <service id="SwagUcp\Service\CatalogSearchService">
+            <argument type="service" id="Shopware\Core\Content\Product\SalesChannel\Search\ProductSearchRoute"/>
+            <argument type="service" id="Shopware\Core\Content\Product\SalesChannel\Listing\ProductListingRoute"/>
+        </service>
+
+        <service id="SwagUcp\Service\CatalogLookupService">
+            <argument type="service" id="sales_channel.product.repository"/>
+        </service>
+
+        <service id="SwagUcp\Controller\CatalogController">
+            <argument type="service" id="SwagUcp\Service\CatalogSearchService"/>
+            <argument type="service" id="SwagUcp\Service\CatalogLookupService"/>
+            <argument type="service" id="SwagUcp\Service\AgentAuthorizationService"/>
+            <argument type="service" id="SwagUcp\Service\DiscoveryService"/>
+            <argument type="service" id="SwagUcp\Service\ResponseSigningService"/>
+            <tag name="controller.service_arguments"/>
+        </service>
+
+        <!-- Cart Services -->
+        <service id="SwagUcp\Service\CartManagementService">
+            <argument type="service" id="Shopware\Core\Checkout\Cart\SalesChannel\CartService"/>
+            <argument type="service" id="SwagUcp\Repository\UcpCartRepository"/>
+            <argument type="service" id="SwagUcp\Service\DiscoveryService"/>
+        </service>
+
+        <service id="SwagUcp\Controller\CartController">
+            <argument type="service" id="SwagUcp\Service\CartManagementService"/>
+            <argument type="service" id="SwagUcp\Service\AgentAuthorizationService"/>
+            <argument type="service" id="SwagUcp\Service\DiscoveryService"/>
+            <argument type="service" id="SwagUcp\Service\ResponseSigningService"/>
+            <tag name="controller.service_arguments"/>
+        </service>
+
+        <service id="SwagUcp\Repository\UcpCartRepository">
+            <argument type="service" id="Doctrine\DBAL\Connection"/>
+        </service>
+
+        <!-- Extension Services -->
+        <service id="SwagUcp\Service\DiscountService">
+            <argument type="service" id="Shopware\Core\Checkout\Cart\SalesChannel\CartService"/>
+        </service>
+
+        <service id="SwagUcp\Service\BuyerConsentService"/>
+
+        <service id="SwagUcp\Service\Ap2MandateService">
+            <argument type="service" id="SwagUcp\Service\SignatureVerificationService"/>
+            <argument type="service" id="SwagUcp\Service\KeyManagementService"/>
+            <argument type="service" id="SwagUcp\Service\PlatformProfileService"/>
+        </service>
+
         <!-- Mappers -->
+        <service id="SwagUcp\Mapper\CartMapper"/>
+
+        <service id="SwagUcp\Mapper\ProductMapper"/>
+
         <service id="SwagUcp\Mapper\CheckoutMapper">
             <argument type="service" id="SwagUcp\Service\PaymentHandlerService"/>
+        </service>
+
+        <!-- Identity Linking Services -->
+        <service id="SwagUcp\Service\IdentityLinkingService">
+            <argument type="service" id="SwagUcp\Repository\UcpAuthorizationCodeRepository"/>
+            <argument type="service" id="SwagUcp\Service\SignatureVerificationService"/>
+            <argument type="service" id="SwagUcp\Service\KeyManagementService"/>
+        </service>
+
+        <service id="SwagUcp\Controller\IdentityController">
+            <argument type="service" id="SwagUcp\Service\IdentityLinkingService"/>
+            <tag name="controller.service_arguments"/>
+        </service>
+
+        <service id="SwagUcp\Repository\UcpAuthorizationCodeRepository">
+            <argument type="service" id="Doctrine\DBAL\Connection"/>
         </service>
 
         <!-- Repositories -->
